@@ -118,6 +118,94 @@ function linkedEditRuns(oldTokens, newTokens) {
 // 用定宽的对角线记录代替每次迭代分配路径对象，保持规则规定的删除优先。
 const MAX_TRACE_DEPTH = 5500;
 
+function uniquePositions(codes, size) {
+  const positions = new Int32Array(size);
+  for (let i = 0; i < codes.length; i++) {
+    const code = codes[i];
+    positions[code] = positions[code] === 0 ? i + 1 : -1;
+  }
+  return positions;
+}
+
+function requiredSuffix(codes, otherPositions) {
+  const required = new Int32Array(codes.length + 1);
+  for (let i = codes.length - 1; i >= 0; i--) {
+    required[i] = required[i + 1] + (otherPositions[codes[i]] === 0 ? 1 : 0);
+  }
+  return required;
+}
+
+function matchGap(oldCodes, newCodes, oldStart, newStart, oldEnd, newEnd, gapRow) {
+  let kept = 0;
+  while (oldStart < oldEnd && newStart < newEnd && oldCodes[oldStart] === newCodes[newStart]) {
+    oldStart++;
+    newStart++;
+    kept++;
+  }
+  while (oldStart < oldEnd && newStart < newEnd && oldCodes[oldEnd - 1] === newCodes[newEnd - 1]) {
+    oldEnd--;
+    newEnd--;
+    kept++;
+  }
+  const width = newEnd - newStart;
+  const height = oldEnd - oldStart;
+  if (width === 0 || height === 0 || width * height > 4096) return kept;
+  gapRow.fill(0, 0, width + 1);
+  for (let oldIndex = oldStart; oldIndex < oldEnd; oldIndex++) {
+    let diagonal = 0;
+    for (let j = 1; j <= width; j++) {
+      const above = gapRow[j];
+      gapRow[j] = oldCodes[oldIndex] === newCodes[newStart + j - 1]
+        ? diagonal + 1 : Math.max(above, gapRow[j - 1]);
+      diagonal = above;
+    }
+  }
+  return kept + gapRow[width];
+}
+
+export function remainingBounds(oldCodes, newCodes, codeCount) {
+  const oldPositions = uniquePositions(oldCodes, codeCount + 1);
+  const newPositions = uniquePositions(newCodes, codeCount + 1);
+  const oldRequired = requiredSuffix(oldCodes, newPositions);
+  const newRequired = requiredSuffix(newCodes, oldPositions);
+
+  // 唯一同行在新文本位置的最长递增子序列，是一条可行的共同子序列骨架。
+  const tails = new Int32Array(oldCodes.length);
+  const preceding = new Int32Array(oldCodes.length);
+  let count = 0;
+  for (let i = 0; i < oldCodes.length; i++) {
+    const code = oldCodes[i];
+    const position = newPositions[code];
+    if (oldPositions[code] <= 0 || position <= 0) continue;
+    let begin = 0;
+    let end = count;
+    while (begin < end) {
+      const mid = (begin + end) >>> 1;
+      if (newPositions[oldCodes[tails[mid]]] < position) begin = mid + 1;
+      else end = mid;
+    }
+    preceding[i] = begin === 0 ? -1 : tails[begin - 1];
+    tails[begin] = i;
+    if (begin === count) count++;
+  }
+
+  // 骨架间的小段补上最长匹配；大段只匹配相同的开头和结尾。所得编辑数只作上界。
+  const gapRow = new Uint16Array(4097);
+  let oldEnd = oldCodes.length;
+  let newEnd = newCodes.length;
+  let matched = count;
+  let anchor = count === 0 ? -1 : tails[count - 1];
+  while (anchor >= 0) {
+    const nextIndex = newPositions[oldCodes[anchor]] - 1;
+    matched += matchGap(oldCodes, newCodes, anchor + 1, nextIndex + 1, oldEnd, newEnd, gapRow);
+    oldEnd = anchor;
+    newEnd = nextIndex;
+    anchor = preceding[anchor];
+  }
+  matched += matchGap(oldCodes, newCodes, 0, 0, oldEnd, newEnd, gapRow);
+  return { oldRequired, newRequired, limit: oldCodes.length + newCodes.length - 2 * matched };
+}
+
 function editRuns(oldTokens, newTokens) {
   const oldLen = oldTokens.length;
   const newLen = newTokens.length;
@@ -138,24 +226,31 @@ function editRuns(oldTokens, newTokens) {
     return id;
   });
   const newCodes = Int32Array.from(newTokens, (line) => ids.get(line) ?? 0);
-  // 每层实际存储 d+1 条有效奇偶性的对角线，值是已匹配到的旧行数量。
-  const trace = [Int32Array.of(common)];
-  const limit = Math.min(oldLen + newLen, MAX_TRACE_DEPTH);
+  const bounds = remainingBounds(oldCodes, newCodes, ids.size);
+  const maxDeleted = (bounds.limit + oldLen - newLen) / 2;
+  const maxInserted = (bounds.limit + newLen - oldLen) / 2;
+  const oldRequired = bounds.oldRequired;
+  const newRequired = bounds.newRequired;
+  // 存储旧坐标加一，让初始化的零表示不可达。两边留空位以免搜索时单独判断边界。
+  const Row = oldLen < 65535 ? Uint16Array : Uint32Array;
+  const trace = [Row.of(0, common + 1, 0)];
+  const limit = Math.min(bounds.limit, MAX_TRACE_DEPTH);
   for (let depth = 1; depth <= limit; depth++) {
     const previous = trace[depth - 1];
-    const row = new Int32Array(depth + 1);
-    for (let index = 0; index <= depth; index++) {
+    const first = Math.max(0, depth - maxInserted);
+    const last = Math.min(depth, maxDeleted);
+    const row = new Row(last + 3);
+    for (let index = first; index <= last; index++) {
       const diagonal = 2 * index - depth;
-      const removal = index > 0 ? previous[index - 1] : -1;
-      const insertion = index < depth ? previous[index] : -1;
+      const removal = previous[index] - 1;
+      const insertion = previous[index + 1] - 1;
       const afterDeletion = removal >= 0 && removal < oldLen ? removal + 1 : -1;
       const afterInsertion = insertion >= 0 && insertion - diagonal <= newLen ? insertion : -1;
       let oldPos = Math.max(afterDeletion, afterInsertion);
-      if (oldPos < 0) {
-        row[index] = -1;
-        continue;
-      }
+      if (oldPos < 0) continue;
       let newPos = oldPos - diagonal;
+      // 缺席行只能分别删除或插入。继续前进也无法降低某类已花及必花编辑的总和。
+      if (index + oldRequired[oldPos] > maxDeleted || depth - index + newRequired[newPos] > maxInserted) continue;
       while (oldPos < oldLen && newPos < newLen && oldCodes[oldPos] === newCodes[newPos]) {
         oldPos++;
         newPos++;
@@ -163,7 +258,7 @@ function editRuns(oldTokens, newTokens) {
       if (oldPos === oldLen && newPos === newLen) {
         return reconstructRuns(trace, depth, diagonal, oldLen, newLen);
       }
-      row[index] = oldPos;
+      row[index + 1] = oldPos + 1;
     }
     trace.push(row);
   }
@@ -177,8 +272,8 @@ function reconstructRuns(trace, depth, diagonal, oldLen, newLen) {
   for (let layer = depth; layer > 0; layer--) {
     const previous = trace[layer - 1];
     const index = (diagonal + layer) / 2;
-    const removal = index > 0 ? previous[index - 1] : -1;
-    const insertion = index < layer ? previous[index] : -1;
+    const removal = previous[index] - 1;
+    const insertion = previous[index + 1] - 1;
     const afterDeletion = removal >= 0 && removal < oldLen ? removal + 1 : -1;
     const afterInsertion = insertion >= 0 && insertion - diagonal <= newLen ? insertion : -1;
     const deleting = afterDeletion >= afterInsertion;
